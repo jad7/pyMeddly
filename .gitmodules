@@ -1,0 +1,3 @@
+[submodule "upstream-meddly"]
+	path = external/meddly
+	url = https://github.com/asminer/meddly.git
