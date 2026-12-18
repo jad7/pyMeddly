@@ -4,7 +4,7 @@ Python wrapper around [MEDDLY](https://github.com/asminer/meddly), the C++ decis
 
 ## Install
 
-Requires Python 3.10+, a C++17 compiler, CMake, and a compatible MEDDLY installation. The bindings were developed against MEDDLY 0.19.1, commit `accce9a766d1f0ac6e67fec5ba648f6751a811e1`. macOS was tested; Linux and Windows have not yet been verified.
+Requires Python 3.10+, a C++17 compiler, CMake, and a compatible MEDDLY installation. The bindings were developed against MEDDLY 0.19.1, commit `accce9a766d1f0ac6e67fec5ba648f6751a811e1`. macOS and Linux AArch64 have been tested; Windows has not. Linux AArch64 requires the [signed-level fix](docs/user-guide.md#requirements) until it is merged upstream.
 
 ```sh
 git submodule update --init --recursive

@@ -9,7 +9,16 @@ Python bindings for the MEDDLY decision diagram library, implemented with pybind
 - Optional: GMP headers and library, and MEDDLY built with GMP, for exact cardinality
 - The bindings were developed against MEDDLY 0.19.1 at commit `accce9a766d1f0ac6e67fec5ba648f6751a811e1`
 
-The native API and ABI can change between MEDDLY versions. Build and run against the same installation. macOS is tested. Linux and Windows have not been verified.
+The native API and ABI can change between MEDDLY versions. Build and run against the same installation. macOS and Linux AArch64 have been tested; Windows has not been verified.
+
+On Linux AArch64 with unsigned plain `char`, upstream commit `accce9a` can crash when building relations. Until the upstream fix is merged, build MEDDLY from [the signed-level fix branch](https://github.com/jad7/meddly/tree/jad/fix-signed-level-storage) instead. Build the bindings against the headers and shared library from that same checkout.
+
+```sh
+git clone --branch jad/fix-signed-level-storage git@github.com:jad7/meddly.git /tmp/meddly-arm-fixed
+meson setup /tmp/meddly-arm-build /tmp/meddly-arm-fixed --prefix="$HOME/.local/meddly"
+meson compile -C /tmp/meddly-arm-build
+meson install -C /tmp/meddly-arm-build
+```
 
 ## Build and install
 
@@ -240,6 +249,11 @@ version are exposed.
 
 ## API notes
 
+- Numeric edges have `minimum(other)` and `maximum(other)` for pointwise extrema. Integer edges also support `%`: MEDDLY uses C++ remainder semantics, so the result follows the dividend's sign. As with division, a zero divisor is undefined in MEDDLY; ensure it is nonzero for every assignment.
+- `edge.value_range()` returns `(minimum, maximum)` for numeric multi-terminal diagrams, including default values. Other forest types are not supported by MEDDLY's range operation.
+- `forest.variable_order` lists variable numbers from lowest to highest level. `reorder_variables(order)` sets that order, and `swap_adjacent_variables(level)` swaps the variables at the given one-based level and the next. Assignments remain in the original domain variable order. Reordering currently supports multi-terminal forests; serialization requires the default variable order.
+- `edge.iter_minterms()` lazily yields `(assignment, value)` for nontransparent entries of a set, or `(source, destination, value)` for a relation. Reordering the forest invalidates its iterators.
+- `forest.inspect_graph([edge, ...], max_nodes=1000)` returns a snapshot of roots, nodes, sparse branches, edge values and terminal values. Handles identify shared nodes within this snapshot; omitted sparse branches represent the transparent value. For identity-reduced relations a skipped primed level also enforces equality with its unprimed counterpart.
 - `Forest(domain, *, relation=False, range=Range.BOOL, labeling=Labeling.MULTI_TERMINAL)` creates a forest. Ranges are `BOOL`, `INT`, and `REAL`. `EVPLUS` requires an integer forest. `EVTIMES` requires a real relation forest.
 - `constant(value)`, `variable(level, primed=False)`, and `point(assignment, value=None, *, to=None, default=None)` construct edges. A point defaults to one (or true) on the pattern and zero (or false) elsewhere. Explicit values must match the range. Real values are finite and subject to native floating-point precision.
 - Boolean edges support `|`, `&`, `-`, and `~`. Numeric edges support `+`, `-`, `*`, and `/` where the native forest type supports the operation. Division follows MEDDLY's numeric semantics, including integer truncation toward zero. Division by zero may raise `ZeroDivisionError`. MEDDLY specifies division by zero as undefined: a zero denominator may even produce a value instead of raising. Ensure the denominator is nonzero for every assignment.

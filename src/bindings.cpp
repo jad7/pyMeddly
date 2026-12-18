@@ -134,6 +134,7 @@ struct Forest : std::enable_shared_from_this<Forest> {
     md::edge_labeling labeling;
     Policies policies;
     double terminal_precision;
+    size_t reorder_generation = 0;
     md::forest* native = nullptr;
 
     Forest(std::shared_ptr<Domain> d, bool r, md::range_type t, md::edge_labeling l,
@@ -166,6 +167,46 @@ struct Forest : std::enable_shared_from_this<Forest> {
     }
     Forest(const Forest&) = delete;
     Forest& operator=(const Forest&) = delete;
+
+    std::vector<int> variable_order() const {
+        std::vector<int> order(domain->bounds.size() + 1);
+        native->getVariableOrder(order.data());
+        return std::vector<int>(order.begin() + 1, order.end());
+    }
+
+    void reorder_variables(const std::vector<int>& order) {
+        if (labeling != md::edge_labeling::MULTI_TERMINAL) {
+            PyErr_SetString(PyExc_NotImplementedError, "reordering is currently supported only for multi-terminal forests");
+            throw py::error_already_set();
+        }
+        const auto n = domain->bounds.size();
+        if (order.size() != n) throw py::value_error("order must contain each variable exactly once");
+        std::vector<bool> seen(n + 1, false);
+        for (int var : order) {
+            if (var < 1 || static_cast<size_t>(var) > n || seen[var])
+                throw py::value_error("order must contain each variable exactly once");
+            seen[var] = true;
+        }
+        std::vector<int> native_order(1, 0);
+        native_order.insert(native_order.end(), order.begin(), order.end());
+        ++reorder_generation;
+        native->reorderVariables(native_order.data());
+    }
+
+    void swap_variables(int level) {
+        auto order = variable_order();
+        if (level < 1 || static_cast<size_t>(level) >= order.size())
+            throw py::value_error("level must identify two adjacent levels");
+        std::swap(order[level - 1], order[level]);
+        reorder_variables(order);
+    }
+
+    void require_default_order_for_archive() const {
+        auto order = variable_order();
+        for (size_t i = 0; i < order.size(); ++i)
+            if (order[i] != static_cast<int>(i + 1))
+                throw py::value_error("serialization requires the default variable order");
+    }
 
     md::rangeval value(py::handle obj, bool default_one) const {
         if (obj.is_none()) {
@@ -213,6 +254,7 @@ struct Forest : std::enable_shared_from_this<Forest> {
         } else if (!to.is_none()) {
             throw py::value_error("'to' is only valid for relation forests");
         }
+        const auto order = variable_order();
         for (size_t i = 0; i < n; ++i) {
             int a = from[i], b = relation ? dest[i] : 0;
             const int bound = domain->bounds[i];
@@ -220,8 +262,10 @@ struct Forest : std::enable_shared_from_this<Forest> {
                 throw py::value_error("assignment value outside domain");
             if (relation && ((b < 0 && !(pattern && (b == md::DONT_CARE || b == md::DONT_CHANGE))) || b >= bound))
                 throw py::value_error("'to' value outside domain");
-            if (relation) m.setVars(static_cast<unsigned>(i + 1), a, b);
-            else m.setVar(static_cast<unsigned>(i + 1), a);
+            const auto pos = std::find(order.begin(), order.end(), static_cast<int>(i + 1));
+            const unsigned level = static_cast<unsigned>(pos - order.begin() + 1);
+            if (relation) m.setVars(level, a, b);
+            else m.setVar(level, a);
         }
     }
 
@@ -231,6 +275,7 @@ struct Forest : std::enable_shared_from_this<Forest> {
                                 py::object to, py::object def);
     void write_dot(const std::vector<std::shared_ptr<Edge>>& edges, const std::string& basename) const;
     py::dict ev_graph(const std::vector<std::shared_ptr<Edge>>& edges) const;
+    py::dict inspect_graph(const std::vector<std::shared_ptr<Edge>>& edges, size_t max_nodes) const;
     py::bytes dumps(const std::vector<std::shared_ptr<Edge>>& edges) const;
     std::vector<std::shared_ptr<Edge>> loads(py::bytes data);
 };
@@ -267,8 +312,10 @@ struct Edge {
         bool boolean = forest->range == md::range_type::BOOLEAN;
         if ((op == "union" || op == "intersection") && !boolean)
             throw py::type_error("set operations require a boolean forest");
-        if ((op == "add" || op == "multiply" || op == "divide") && boolean)
+        if ((op == "add" || op == "multiply" || op == "divide" || op == "minimum" || op == "maximum") && boolean)
             throw py::type_error("arithmetic requires a numeric forest");
+        if (op == "modulo" && forest->range != md::range_type::INTEGER)
+            throw py::type_error("modulo requires an integer forest");
         auto result = std::make_shared<Edge>(forest);
         if (op == "union") md::apply(md::UNION(), native, other.native, result->native);
         else if (op == "intersection") md::apply(md::INTERSECTION(), native, other.native, result->native);
@@ -279,6 +326,9 @@ struct Edge {
         else if (op == "add") md::apply(md::PLUS(), native, other.native, result->native);
         else if (op == "multiply") md::apply(md::MULTIPLY(), native, other.native, result->native);
         else if (op == "divide") md::apply(md::DIVIDE(), native, other.native, result->native);
+        else if (op == "minimum") md::apply(md::MINIMUM(), native, other.native, result->native);
+        else if (op == "maximum") md::apply(md::MAXIMUM(), native, other.native, result->native);
+        else if (op == "modulo") md::apply(md::MODULO(), native, other.native, result->native);
         else throw std::runtime_error("unknown operation");
         return result;
     }
@@ -295,6 +345,21 @@ struct Edge {
         double result = 0;
         md::apply(md::CARDINALITY, native, result);
         return result;
+    }
+
+    py::tuple value_range() const {
+        if (forest->range == md::range_type::BOOLEAN || forest->labeling != md::edge_labeling::MULTI_TERMINAL)
+            throw py::value_error("value range requires a numeric multi-terminal forest");
+        if (forest->range == md::range_type::INTEGER) {
+            long low = 0, high = 0;
+            md::MIN_RANGE().apply(native, low);
+            md::MAX_RANGE().apply(native, high);
+            return py::make_tuple(low, high);
+        }
+        double low = 0, high = 0;
+        md::MIN_RANGE().apply(native, low);
+        md::MAX_RANGE().apply(native, high);
+        return py::make_tuple(low, high);
     }
 
     py::object cardinality_exact() const {
@@ -395,6 +460,45 @@ struct Edge {
     }
 };
 
+struct MintermIterator {
+    std::shared_ptr<Edge> edge;
+    size_t generation;
+    md::dd_edge::iterator iterator;
+
+    static md::dd_edge::iterator begin(const std::shared_ptr<Edge>& e) {
+        return e->native.begin();
+    }
+
+    explicit MintermIterator(std::shared_ptr<Edge> e)
+        : edge(std::move(e)), generation(edge->forest->reorder_generation), iterator(begin(edge)) {}
+
+    py::tuple next() {
+        if (generation != edge->forest->reorder_generation)
+            throw std::runtime_error("forest variable order changed during iteration");
+        if (!iterator) throw py::stop_iteration();
+        const md::minterm& m = *iterator;
+        const auto order = edge->forest->variable_order();
+        std::vector<int> from(order.size()), to(order.size());
+        for (size_t i = 0; i < from.size(); ++i) {
+            const auto pos = std::find(order.begin(), order.end(), static_cast<int>(i + 1));
+            unsigned level = static_cast<unsigned>(pos - order.begin() + 1);
+            if (edge->forest->relation) m.getVars(level, from[i], to[i]);
+            else from[i] = m.getVar(level);
+        }
+        const md::rangeval& value = m.getValue();
+        py::object result;
+        if (value.isPlusInfinity()) result = py::float_(std::numeric_limits<double>::infinity());
+        else switch (value.getType()) {
+            case md::range_type::BOOLEAN: result = py::bool_(static_cast<bool>(value)); break;
+            case md::range_type::INTEGER: result = py::int_(static_cast<long>(value)); break;
+            case md::range_type::REAL: result = py::float_(static_cast<double>(value)); break;
+        }
+        ++iterator;
+        if (edge->forest->relation) return py::make_tuple(from, to, result);
+        return py::make_tuple(from, result);
+    }
+};
+
 std::shared_ptr<Edge> Forest::constant(py::object v) {
     auto result = std::make_shared<Edge>(shared_from_this());
     native->createConstant(value(v, false), result->native);
@@ -478,6 +582,66 @@ struct RecycleNode {
 };
 }
 
+py::dict Forest::inspect_graph(const std::vector<std::shared_ptr<Edge>>& edges, size_t max_nodes) const {
+    if (edges.empty()) throw py::value_error("at least one edge is required");
+    if (!max_nodes) throw py::value_error("max_nodes must be positive");
+    const bool ev = labeling != md::edge_labeling::MULTI_TERMINAL;
+    py::list roots, nodes;
+    py::dict terminals;
+    std::vector<md::node_handle> pending;
+    std::set<md::node_handle> seen;
+    auto add_terminal = [&](md::node_handle handle) {
+        py::object v;
+        if (ev) {
+            if (handle != 0 && handle != -1) throw std::runtime_error("unknown edge-valued terminal");
+            v = py::str(handle == 0 ? (labeling == md::edge_labeling::EVPLUS ? "infinity" : "zero") : "normal");
+        } else {
+            md::terminal t(native->getTerminalType(), handle);
+            if (range == md::range_type::BOOLEAN) v = py::bool_(t.getBoolean());
+            else if (range == md::range_type::INTEGER) v = py::int_(t.getInteger());
+            else v = py::float_(t.getReal());
+        }
+        terminals[py::int_(handle)] = v;
+    };
+    for (const auto& edge : edges) {
+        if (!edge || edge->forest.get() != this) throw py::value_error("all edges must belong to this forest");
+        const auto h = edge->native.getNode();
+        py::dict root;
+        root["node"] = h;
+        root["value"] = ev ? ev_number(edge->native.getEdgeValue()) : py::none();
+        roots.append(root);
+        if (h > 0) pending.push_back(h); else add_terminal(h);
+    }
+    while (!pending.empty()) {
+        const auto h = pending.back(); pending.pop_back();
+        if (!seen.insert(h).second) continue;
+        if (seen.size() > max_nodes) throw py::value_error("diagram exceeds max_nodes");
+        std::unique_ptr<md::unpacked_node, RecycleNode> node(md::unpacked_node::newFromNode(native, h, md::SPARSE_ONLY));
+        py::dict item;
+        item["node"] = h;
+        item["level"] = native->getNodeLevel(h);
+        py::list branches;
+        for (unsigned i = 0; i < node->getSize(); ++i) {
+            const auto child = node->down(i);
+            py::dict branch;
+            branch["index"] = node->index(i);
+            branch["node"] = child;
+            branch["value"] = ev ? ev_number(node->edgeval(i)) : py::none();
+            branches.append(branch);
+            if (child > 0) pending.push_back(child); else add_terminal(child);
+        }
+        item["branches"] = branches;
+        nodes.append(item);
+    }
+    py::dict result;
+    result["roots"] = roots;
+    result["nodes"] = nodes;
+    result["terminals"] = terminals;
+    result["variable_order"] = variable_order();
+    result["identity_reduced"] = relation && native->isIdentityReduced();
+    return result;
+}
+
 py::dict Forest::ev_graph(const std::vector<std::shared_ptr<Edge>>& edges) const {
     if (labeling != md::edge_labeling::EVPLUS && labeling != md::edge_labeling::EVTIMES)
         throw py::value_error("edge-valued forest required");
@@ -541,6 +705,7 @@ void Forest::write_dot(const std::vector<std::shared_ptr<Edge>>& edges,
 }
 
 py::bytes Forest::dumps(const std::vector<std::shared_ptr<Edge>>& edges) const {
+    require_default_order_for_archive();
     for (const auto& e : edges)
         if (!e || e->forest.get() != this) throw py::value_error("all edges must belong to this forest");
     std::ostringstream stream;
@@ -560,6 +725,7 @@ py::bytes Forest::dumps(const std::vector<std::shared_ptr<Edge>>& edges) const {
 }
 
 std::vector<std::shared_ptr<Edge>> Forest::loads(py::bytes data) {
+    require_default_order_for_archive();
     if (py::len(data) > max_archive_size) throw py::value_error("MEDDLY archive exceeds 256 MiB");
     std::string archive = data;
     const std::string header = archive_header(*this);
@@ -661,6 +827,9 @@ PYBIND11_MODULE(_native, m) {
         .value("MULTI_TERMINAL", md::edge_labeling::MULTI_TERMINAL)
         .value("EVPLUS", md::edge_labeling::EVPLUS)
         .value("EVTIMES", md::edge_labeling::EVTIMES);
+    py::class_<MintermIterator>(m, "_MintermIterator")
+        .def("__iter__", [](MintermIterator& it) -> MintermIterator& { return it; }, py::return_value_policy::reference_internal)
+        .def("__next__", &MintermIterator::next);
     py::class_<Domain, std::shared_ptr<Domain>>(m, "Domain")
         .def(py::init<std::vector<int>>(), py::arg("bounds"))
         .def_property_readonly("bounds", [](const Domain& d) { return d.bounds; });
@@ -675,8 +844,12 @@ PYBIND11_MODULE(_native, m) {
         .def_readonly("range", &Forest::range)
         .def_readonly("labeling", &Forest::labeling)
         .def_readonly("terminal_precision", &Forest::terminal_precision)
+        .def_property_readonly("variable_order", &Forest::variable_order)
+        .def("reorder_variables", &Forest::reorder_variables, py::arg("order"))
+        .def("swap_adjacent_variables", &Forest::swap_variables, py::arg("level"))
         .def("_write_dot", &Forest::write_dot, py::arg("edges"), py::arg("basename"))
         .def("_ev_graph", &Forest::ev_graph, py::arg("edges"))
+        .def("inspect_graph", &Forest::inspect_graph, py::arg("edges"), py::kw_only(), py::arg("max_nodes") = 1000)
         .def("dumps", &Forest::dumps, py::arg("edges"))
         .def("loads", &Forest::loads, py::arg("data"))
         .def("constant", &Forest::constant, py::arg("value"))
@@ -687,7 +860,11 @@ PYBIND11_MODULE(_native, m) {
         .def_property_readonly("forest", [](const Edge& e) { return e.forest; })
         .def_property_readonly("node_count", [](const Edge& e) { return e.native.getNodeCount(); })
         .def("evaluate", &Edge::evaluate, py::arg("assignment"), py::kw_only(), py::arg("to") = py::none())
+        .def("iter_minterms", [](const std::shared_ptr<Edge>& e) { return std::make_unique<MintermIterator>(e); })
         .def("cardinality", &Edge::cardinality)
+        .def("value_range", &Edge::value_range)
+        .def("minimum", [](const Edge& a, const Edge& b) { return a.binary(b, "minimum"); }, py::arg("other"))
+        .def("maximum", [](const Edge& a, const Edge& b) { return a.binary(b, "maximum"); }, py::arg("other"))
         .def("cardinality_exact", &Edge::cardinality_exact)
         .def("dumps", [](const std::shared_ptr<Edge>& e) { return e->forest->dumps({e}); })
         .def("equals", [](const Edge& e, const Edge& other) {
@@ -711,6 +888,7 @@ PYBIND11_MODULE(_native, m) {
         .def("__add__", [](const Edge& a, const Edge& b) { return a.binary(b, "add"); }, py::is_operator())
         .def("__sub__", [](const Edge& a, const Edge& b) { return a.binary(b, "subtract"); }, py::is_operator())
         .def("__mul__", [](const Edge& a, const Edge& b) { return a.binary(b, "multiply"); }, py::is_operator())
+        .def("__mod__", [](const Edge& a, const Edge& b) { return a.binary(b, "modulo"); }, py::is_operator())
         .def("__truediv__", [](const Edge& a, const Edge& b) { return a.binary(b, "divide"); }, py::is_operator());
     m.def("library_info", [](int what) -> py::object {
         const char* info = md::getLibraryInfo(what);
